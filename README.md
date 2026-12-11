@@ -3,12 +3,12 @@
 
 # WebSocket (`github.com/c2FmZQ/websocket`)
 
-`github.com/c2FmZQ/websocket` is a fork of [gorilla/websocket](https://github.com/gorilla/websocket) that adds server-side support for:
+`github.com/c2FmZQ/websocket` is a fork of [gorilla/websocket](https://github.com/gorilla/websocket) that adds support for:
 
-* **WebSocket over HTTP/2** ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441) Extended `CONNECT`, including cleartext `h2c`)
-* **WebSocket over HTTP/3** ([RFC 9220](https://www.rfc-editor.org/rfc/rfc9220) Extended `CONNECT`, compatible with [`quic-go/http3`](https://pkg.go.dev/github.com/quic-go/quic-go/http3))
+* **WebSocket over HTTP/2** ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441) Extended `CONNECT`, including cleartext `h2c`) — both server and client (client opt-in, with optional HTTP/1.1 Upgrade fallback)
+* **WebSocket over HTTP/3** ([RFC 9220](https://www.rfc-editor.org/rfc/rfc9220) Extended `CONNECT`, server-side, compatible with [`quic-go/http3`](https://pkg.go.dev/github.com/quic-go/quic-go/http3))
 
-`Upgrader.Upgrade` returns a concrete `*websocket.Conn` across HTTP/1.1, HTTP/2, and HTTP/3, preserving drop-in API compatibility with `gorilla/websocket`—including subprotocol negotiation, `permessage-deflate` compression ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692)), `PreparedMessage`, `WriteBufferPool`, and JSON helpers—with no additional runtime dependencies.
+`Upgrader.Upgrade` and `Dialer.Dial` / `Dialer.DialContext` return a concrete `*websocket.Conn` across HTTP/1.1, HTTP/2, and HTTP/3, preserving drop-in API compatibility with `gorilla/websocket`—including subprotocol negotiation, `permessage-deflate` compression ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692)), `PreparedMessage`, `WriteBufferPool`, and JSON helpers.
 
 ## Installation
 
@@ -65,6 +65,21 @@ go get github.com/c2FmZQ/websocket
 
 4. **Middleware:**
    Any middleware that wraps `http.ResponseWriter` must implement `Unwrap() http.ResponseWriter` so that `http.ResponseController` can reach the stream's deadlines and flushing. Without deadlines, a peer could block the connection forever, so `Upgrade` rejects HTTP/2 and HTTP/3 requests with `500 Internal Server Error` when they are unavailable.
+
+## HTTP/2 Client Notes
+
+* **Opt-in:** By default (`Dialer.Protocols == nil`), `Dialer` uses HTTP/1.1 Upgrade only. Set `Dialer.Protocols` to use RFC 8441 Extended `CONNECT`.
+* **HTTP/2 with HTTP/1.1 fallback:** `Dialer` advertises ALPN `["h2", "http/1.1"]` for `wss://` URLs, uses Extended `CONNECT` when the server advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`, and falls back to HTTP/1.1 Upgrade on a fresh connection if the server does not advertise Extended `CONNECT` or responds with `405 Method Not Allowed`:
+  ```go
+  var p http.Protocols
+  p.SetHTTP1(true)
+  p.SetHTTP2(true)
+  dialer := &websocket.Dialer{Protocols: &p}
+  ```
+* **HTTP/2 only:** Without `p.SetHTTP1(true)`, `Dialer` requires HTTP/2 and never falls back.
+* **Cleartext HTTP/2 (`h2c`) for `ws://` URLs:** call `p.SetUnencryptedHTTP2(true)` (optionally with `p.SetHTTP1(true)` to fall back to HTTP/1.1).
+* **Read deadlines:** over HTTP/2, a read deadline that expires while a read is blocked aborts the stream, so the connection can no longer be written to either (for example, to send a close message).
+* **Go 1.27 build tag (`-tags http2legacy`):** Go 1.27's `net/http` rejects the `:protocol` header ([go.dev/issue/53208](https://go.dev/issue/53208)), and `golang.org/x/net/http2` wraps `net/http` by default on Go 1.27. Build with `-tags http2legacy` to use the HTTP/2 client on Go 1.27. Without that tag, dials that attempt HTTP/2 fail with `websocket.ErrHTTP2ExtendedConnectUnavailable` (they do not silently fall back).
 
 ## License
 
