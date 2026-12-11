@@ -136,6 +136,32 @@ type Dialer struct {
 	// If Jar is nil, cookies are not sent in requests and ignored
 	// in responses.
 	Jar http.CookieJar
+
+	// Protocols specifies the HTTP protocols the dialer may use.
+	//
+	// If Protocols is nil, the dialer uses HTTP/1.1 Upgrade only.
+	//
+	// WebSocket over HTTP/2 (RFC 8441 Extended CONNECT) is opt-in. To attempt
+	// HTTP/2 for wss:// URLs and fall back to HTTP/1.1 Upgrade when the server
+	// does not advertise Extended CONNECT or responds with 405 Method Not
+	// Allowed:
+	//
+	//	var p http.Protocols
+	//	p.SetHTTP1(true)
+	//	p.SetHTTP2(true)
+	//	dialer.Protocols = &p
+	//
+	// Without SetHTTP1, the dialer requires HTTP/2 and never falls back. Use
+	// SetUnencryptedHTTP2 to enable cleartext HTTP/2 (h2c) for ws:// URLs.
+	//
+	// Over HTTP/2, a read deadline that expires while a read is blocked
+	// aborts the stream, so the connection can no longer be written to
+	// either (for example, to send a close message).
+	//
+	// On Go 1.27, HTTP/2 Extended CONNECT requires building with
+	// -tags http2legacy (https://go.dev/issue/53208). Without it, dials that
+	// attempt HTTP/2 fail with ErrHTTP2ExtendedConnectUnavailable.
+	Protocols *http.Protocols
 }
 
 // Dial creates a new client connection by calling DialContext with a background context.
@@ -172,6 +198,29 @@ var DefaultDialer = &Dialer{
 // nilDialer is dialer to use when receiver is nil.
 var nilDialer = *DefaultDialer
 
+func (d *Dialer) dialProtocols(scheme string) (tryH2, allowHTTP1 bool, err error) {
+	if d.Protocols == nil {
+		return false, true, nil
+	}
+	if scheme == "https" {
+		tryH2 = d.Protocols.HTTP2()
+	} else {
+		tryH2 = d.Protocols.UnencryptedHTTP2()
+	}
+	allowHTTP1 = d.Protocols.HTTP1()
+	if !tryH2 && !allowHTTP1 {
+		return false, false, errors.New("websocket: no supported HTTP protocol configured")
+	}
+	return tryH2, allowHTTP1, nil
+}
+
+func negotiatedProtocol(conn net.Conn) string {
+	if cs, ok := conn.(connectionStater); ok {
+		return cs.ConnectionState().NegotiatedProtocol
+	}
+	return ""
+}
+
 // DialContext creates a new client connection. Use requestHeader to specify the
 // origin (Origin), subprotocols (Sec-WebSocket-Protocol) and cookies (Cookie).
 // Use the response.Header to get the selected subprotocol
@@ -186,11 +235,6 @@ var nilDialer = *DefaultDialer
 func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader http.Header) (*Conn, *http.Response, error) {
 	if d == nil {
 		d = &nilDialer
-	}
-
-	challengeKey, err := generateChallengeKey()
-	if err != nil {
-		return nil, nil, err
 	}
 
 	u, err := url.Parse(urlStr)
@@ -212,62 +256,14 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 		return nil, nil, errMalformedURL
 	}
 
-	req := &http.Request{
-		Method:     http.MethodGet,
-		URL:        u,
-		Proto:      "HTTP/1.1",
-		ProtoMajor: 1,
-		ProtoMinor: 1,
-		Header:     make(http.Header),
-		Host:       u.Host,
-	}
-	req = req.WithContext(ctx)
-
-	// Set the cookies present in the cookie jar of the dialer
-	if d.Jar != nil {
-		for _, cookie := range d.Jar.Cookies(u) {
-			req.AddCookie(cookie)
-		}
+	tryH2, allowHTTP1, err := d.dialProtocols(u.Scheme)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	// Set the request headers using the capitalization for names and values in
-	// RFC examples. Although the capitalization shouldn't matter, there are
-	// servers that depend on it. The Header.Set method is not used because the
-	// method canonicalizes the header names.
-	req.Header["Upgrade"] = []string{"websocket"}
-	req.Header["Connection"] = []string{"Upgrade"}
-	req.Header["Sec-WebSocket-Key"] = []string{challengeKey}
-	req.Header["Sec-WebSocket-Version"] = []string{"13"}
-	if len(d.Subprotocols) > 0 {
-		req.Header["Sec-WebSocket-Protocol"] = []string{strings.Join(d.Subprotocols, ", ")}
-	}
-	for k, vs := range requestHeader {
-		ck := http.CanonicalHeaderKey(k)
-		switch {
-		case ck == "Host":
-			if len(vs) > 0 {
-				req.Host = vs[0]
-			}
-		case ck == "Upgrade" ||
-			ck == "Connection" ||
-			ck == "Sec-Websocket-Key" ||
-			ck == "Sec-Websocket-Version" ||
-			ck == "Sec-Websocket-Extensions" ||
-			(ck == "Sec-Websocket-Protocol" && len(d.Subprotocols) > 0):
-			return nil, nil, errors.New("websocket: duplicate header not allowed: " + k)
-		case ck == "Sec-Websocket-Protocol":
-			req.Header["Sec-WebSocket-Protocol"] = vs
-		case ck == "Content-Length" || ck == "Transfer-Encoding" || ck == "Trailer":
-			// Request.Write omits these headers only when their names are
-			// canonical. Drop them regardless of case so that they can't
-			// alter the request framing.
-		default:
-			req.Header[k] = vs
-		}
-	}
-
-	if d.EnableCompression {
-		req.Header["Sec-WebSocket-Extensions"] = []string{"permessage-deflate; server_no_context_takeover; client_no_context_takeover"}
+	reqHost, userHeaders, err := d.prepareUserHeaders(u, requestHeader)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	if d.HandshakeTimeout != 0 {
@@ -278,12 +274,157 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 
 	var proxyURL *url.URL
 	if d.Proxy != nil {
-		proxyURL, err = d.Proxy(req)
+		proxyReq := &http.Request{
+			Method:     http.MethodGet,
+			URL:        u,
+			Proto:      "HTTP/1.1",
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Header:     userHeaders,
+			Host:       reqHost,
+		}
+		proxyURL, err = d.Proxy(proxyReq.WithContext(ctx))
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	netDial, err := d.netDialFn(ctx, proxyURL, u)
+
+	if tryH2 {
+		netConn, stopAbort, err := d.dialNetConn(ctx, proxyURL, u, true, allowHTTP1, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		if u.Scheme == "https" {
+			proto := negotiatedProtocol(netConn)
+			switch proto {
+			case "h2":
+				canFallback := allowHTTP1 && !(proxyURL == nil && d.NetDialTLSContext != nil)
+				conn, resp, fallback, err := d.handshakeH2(ctx, netConn, stopAbort, u, reqHost, d.buildH2Headers(u, userHeaders), canFallback, false)
+				if !fallback {
+					return conn, resp, err
+				}
+				// Fall through to HTTP/1.1 fallback below.
+			case "", "http/1.1":
+				if !allowHTTP1 {
+					_ = stopAbort()
+					_ = netConn.Close()
+					return nil, nil, errors.New("websocket: server did not negotiate HTTP/2")
+				}
+				return d.handshakeHTTP1(ctx, netConn, stopAbort, u, reqHost, userHeaders)
+			default:
+				_ = stopAbort()
+				_ = netConn.Close()
+				return nil, nil, fmt.Errorf("websocket: protocol %q was negotiated but is not supported", proto)
+			}
+		} else {
+			conn, resp, fallback, err := d.handshakeH2(ctx, netConn, stopAbort, u, reqHost, d.buildH2Headers(u, userHeaders), allowHTTP1, true)
+			if !fallback {
+				return conn, resp, err
+			}
+			// Fall through to HTTP/1.1 fallback below.
+		}
+
+		// Fallback to HTTP/1.1 Upgrade on a fresh connection.
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		netConn, stopAbort, err = d.dialNetConn(ctx, proxyURL, u, false, true, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		return d.handshakeHTTP1(ctx, netConn, stopAbort, u, reqHost, userHeaders)
+	}
+
+	netConn, stopAbort, err := d.dialNetConn(ctx, proxyURL, u, false, true, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if u.Scheme == "https" {
+		if proto := negotiatedProtocol(netConn); proto != "" && proto != "http/1.1" {
+			_ = stopAbort()
+			_ = netConn.Close()
+			return nil, nil, fmt.Errorf(
+				"websocket: protocol %q was negotiated but is not supported for HTTP/1.1",
+				proto,
+			)
+		}
+	}
+	return d.handshakeHTTP1(ctx, netConn, stopAbort, u, reqHost, userHeaders)
+}
+
+// prepareUserHeaders validates requestHeader and returns the effective Host
+// and filtered user headers (without WebSocket handshake headers or framing
+// headers).
+func (d *Dialer) prepareUserHeaders(u *url.URL, requestHeader http.Header) (string, http.Header, error) {
+	reqHost := u.Host
+	hdr := make(http.Header, len(requestHeader))
+	for k, vs := range requestHeader {
+		if strings.HasPrefix(k, ":") {
+			return "", nil, errors.New("websocket: invalid header name: " + k)
+		}
+		ck := http.CanonicalHeaderKey(k)
+		switch {
+		case ck == "Host":
+			if len(vs) > 0 {
+				reqHost = vs[0]
+			}
+		case ck == "Upgrade" ||
+			ck == "Connection" ||
+			ck == "Sec-Websocket-Key" ||
+			ck == "Sec-Websocket-Version" ||
+			ck == "Sec-Websocket-Extensions" ||
+			(ck == "Sec-Websocket-Protocol" && len(d.Subprotocols) > 0):
+			return "", nil, errors.New("websocket: duplicate header not allowed: " + k)
+		case ck == "Sec-Websocket-Protocol":
+			hdr["Sec-WebSocket-Protocol"] = vs
+		case ck == "Content-Length" || ck == "Transfer-Encoding" || ck == "Trailer":
+			// Request.Write omits these headers only when their names are
+			// canonical. Drop them regardless of case so that they can't
+			// alter the request framing.
+		default:
+			hdr[k] = vs
+		}
+	}
+	return reqHost, hdr, nil
+}
+
+func (d *Dialer) buildH2Headers(u *url.URL, userHeaders http.Header) http.Header {
+	hdr := make(http.Header, len(userHeaders)+4)
+	if d.Jar != nil {
+		tmp := &http.Request{Header: hdr}
+		for _, cookie := range d.Jar.Cookies(u) {
+			tmp.AddCookie(cookie)
+		}
+	}
+	for k, vs := range userHeaders {
+		ck := http.CanonicalHeaderKey(k)
+		if ck == "Keep-Alive" || ck == "Proxy-Connection" {
+			continue
+		}
+		if ck == "Cookie" {
+			hdr["Cookie"] = append(hdr["Cookie"], vs...)
+			continue
+		}
+		hdr[k] = append([]string(nil), vs...)
+	}
+	hdr[":protocol"] = []string{"websocket"}
+	hdr["Sec-WebSocket-Version"] = []string{"13"}
+	if len(d.Subprotocols) > 0 {
+		hdr["Sec-WebSocket-Protocol"] = []string{strings.Join(d.Subprotocols, ", ")}
+	}
+	if d.EnableCompression {
+		hdr["Sec-WebSocket-Extensions"] = []string{"permessage-deflate; server_no_context_takeover; client_no_context_takeover"}
+	}
+	return hdr
+}
+
+func (d *Dialer) dialNetConn(
+	ctx context.Context,
+	proxyURL *url.URL,
+	u *url.URL,
+	tryH2, allowHTTP1, forceHTTP1 bool,
+) (net.Conn, func() error, error) {
+	netDial, err := d.netDialFn(ctx, proxyURL, u, tryH2, allowHTTP1, forceHTTP1)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -304,28 +445,11 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 		})
 	}
 
-	// Close the network connection when returning an error. The variable
-	// netConn is set to nil before the success return at the end of the
-	// function.
-	defer func() {
-		if netConn != nil {
-			// It's safe to ignore the error from Close() because this code is
-			// only executed when returning a more important error to the
-			// application.
-			_ = netConn.Close()
-		}
-	}()
-
 	stopAbort := abortOnCancel(ctx, netConn)
-	defer stopAbort()
 
 	// Do TLS handshake over established connection if a proxy exists.
 	if proxyURL != nil && u.Scheme == "https" {
-
-		cfg := cloneTLSConfig(d.TLSClientConfig)
-		if cfg.ServerName == "" {
-			cfg.ServerName = hostNoPort
-		}
+		cfg := backendTLSConfig(d.TLSClientConfig, hostNoPort, tryH2, allowHTTP1, forceHTTP1)
 		tlsConn := tls.Client(netConn, cfg)
 		netConn = tlsConn
 
@@ -338,8 +462,75 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 		}
 
 		if err != nil {
+			_ = stopAbort()
+			_ = netConn.Close()
 			return nil, nil, err
 		}
+	}
+
+	return netConn, stopAbort, nil
+}
+
+func (d *Dialer) handshakeHTTP1(
+	ctx context.Context,
+	netConn net.Conn,
+	stopAbort func() error,
+	u *url.URL,
+	reqHost string,
+	userHeaders http.Header,
+) (*Conn, *http.Response, error) {
+	// Close the network connection when returning an error. The variable
+	// netConn is set to nil before the success return at the end of the
+	// function.
+	defer func() {
+		if netConn != nil {
+			// It's safe to ignore the error from Close() because this code is
+			// only executed when returning a more important error to the
+			// application.
+			_ = netConn.Close()
+		}
+	}()
+	defer stopAbort()
+
+	challengeKey, err := generateChallengeKey()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	req := &http.Request{
+		Method:     http.MethodGet,
+		URL:        u,
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     make(http.Header, len(userHeaders)+6),
+		Host:       reqHost,
+	}
+	req = req.WithContext(ctx)
+
+	// Set the cookies present in the cookie jar of the dialer.
+	if d.Jar != nil {
+		for _, cookie := range d.Jar.Cookies(u) {
+			req.AddCookie(cookie)
+		}
+	}
+
+	// Set the request headers using the capitalization for names and values in
+	// RFC examples. Although the capitalization shouldn't matter, there are
+	// servers that depend on it. The Header.Set method is not used because the
+	// method canonicalizes the header names.
+	req.Header["Upgrade"] = []string{"websocket"}
+	req.Header["Connection"] = []string{"Upgrade"}
+	req.Header["Sec-WebSocket-Key"] = []string{challengeKey}
+	req.Header["Sec-WebSocket-Version"] = []string{"13"}
+	if len(d.Subprotocols) > 0 {
+		req.Header["Sec-WebSocket-Protocol"] = []string{strings.Join(d.Subprotocols, ", ")}
+	}
+	for k, vs := range userHeaders {
+		req.Header[k] = vs
+	}
+	if d.EnableCompression {
+		req.Header["Sec-WebSocket-Extensions"] = []string{"permessage-deflate; server_no_context_takeover; client_no_context_takeover"}
 	}
 
 	conn := newConn(netConn, false, d.ReadBufferSize, d.WriteBufferSize, d.WriteBufferPool, nil, nil)
@@ -352,6 +543,7 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 		return nil, nil, ctxErrOr(ctx, err)
 	}
 
+	trace := httptrace.ContextClientTrace(ctx)
 	if trace != nil && trace.GotFirstResponseByte != nil {
 		if peek, err := conn.br.Peek(1); err == nil && len(peek) == 1 {
 			trace.GotFirstResponseByte()
@@ -368,7 +560,7 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 	if err != nil {
 		if d.TLSClientConfig != nil {
 			for _, proto := range d.TLSClientConfig.NextProtos {
-				if proto != "http/1.1" {
+				if proto != "http/1.1" && proto != "h2" {
 					return nil, nil, fmt.Errorf(
 						"websocket: protocol %q was given but is not supported;"+
 							"sharing tls.Config with net/http Transport can cause this error: %w",
@@ -399,22 +591,8 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 		return nil, resp, ErrBadHandshake
 	}
 
-	exts := parseExtensions(resp.Header)
-	if !d.EnableCompression && len(exts) > 0 {
-		return nil, resp, errInvalidCompression
-	}
-	for _, ext := range exts {
-		if ext[""] != "permessage-deflate" {
-			continue
-		}
-		_, snct := ext["server_no_context_takeover"]
-		_, cnct := ext["client_no_context_takeover"]
-		if !snct || !cnct {
-			return nil, resp, errInvalidCompression
-		}
-		conn.newCompressionWriter = compressNoContextTakeover
-		conn.newDecompressionReader = decompressNoContextTakeover
-		break
+	if err := d.negotiateClientCompression(resp, conn); err != nil {
+		return nil, resp, err
 	}
 
 	resp.Body = io.NopCloser(bytes.NewReader([]byte{}))
@@ -435,17 +613,39 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 	return conn, resp, nil
 }
 
+func (d *Dialer) negotiateClientCompression(resp *http.Response, conn *Conn) error {
+	exts := parseExtensions(resp.Header)
+	if !d.EnableCompression && len(exts) > 0 {
+		return errInvalidCompression
+	}
+	for _, ext := range exts {
+		if ext[""] != "permessage-deflate" {
+			continue
+		}
+		_, snct := ext["server_no_context_takeover"]
+		_, cnct := ext["client_no_context_takeover"]
+		if !snct || !cnct {
+			return errInvalidCompression
+		}
+		conn.newCompressionWriter = compressNoContextTakeover
+		conn.newDecompressionReader = decompressNoContextTakeover
+		break
+	}
+	return nil
+}
+
 // Returns the dial function to establish the connection to either the backend
 // server or the proxy (if it exists). If the dialed entity is HTTPS, then the
 // returned dial function *also* performs the TLS handshake to the dialed entity.
 // NOTE: If a proxy exists, it is possible for a second TLS handshake to be
 // necessary over the established connection.
-func (d *Dialer) netDialFn(ctx context.Context, proxyURL *url.URL, backendURL *url.URL) (netDialerFunc, error) {
+func (d *Dialer) netDialFn(ctx context.Context, proxyURL *url.URL, backendURL *url.URL, tryH2, allowHTTP1, forceHTTP1 bool) (netDialerFunc, error) {
 	var netDial netDialerFunc
 	if proxyURL != nil {
-		netDial = d.netDialFromURL(proxyURL)
+		// The HTTP/HTTPS proxy hop speaks HTTP/1.1 CONNECT, so never advertise h2 to it.
+		netDial = d.netDialFromURL(proxyURL, false, true, false)
 	} else {
-		netDial = d.netDialFromURL(backendURL)
+		netDial = d.netDialFromURL(backendURL, tryH2, allowHTTP1, forceHTTP1)
 	}
 	// If needed, wrap the dial function to set the connection deadline.
 	if deadline, ok := ctx.Deadline(); ok {
@@ -460,7 +660,7 @@ func (d *Dialer) netDialFn(ctx context.Context, proxyURL *url.URL, backendURL *u
 
 // Returns function to create the connection depending on the Dialer's
 // custom dialing functions and the passed URL of entity connecting to.
-func (d *Dialer) netDialFromURL(u *url.URL) netDialerFunc {
+func (d *Dialer) netDialFromURL(u *url.URL, tryH2, allowHTTP1, forceHTTP1 bool) netDialerFunc {
 	var netDial netDialerFunc
 	switch {
 	case d.NetDialContext != nil:
@@ -478,14 +678,14 @@ func (d *Dialer) netDialFromURL(u *url.URL) netDialerFunc {
 		if d.NetDialTLSContext != nil {
 			netDial = d.NetDialTLSContext
 		} else {
-			netDial = netDialWithTLSHandshake(netDial, d.TLSClientConfig, u)
+			netDial = netDialWithTLSHandshake(netDial, d.TLSClientConfig, u, tryH2, allowHTTP1, forceHTTP1)
 		}
 	}
 	return netDial
 }
 
 // Returns wrapped "netDial" function, performing TLS handshake after connecting.
-func netDialWithTLSHandshake(netDial netDialerFunc, tlsConfig *tls.Config, u *url.URL) netDialerFunc {
+func netDialWithTLSHandshake(netDial netDialerFunc, tlsConfig *tls.Config, u *url.URL, tryH2, allowHTTP1, forceHTTP1 bool) netDialerFunc {
 	return func(ctx context.Context, unused, addr string) (net.Conn, error) {
 		hostPort, hostNoPort := hostPortNoPort(u)
 		trace := httptrace.ContextClientTrace(ctx)
@@ -497,10 +697,7 @@ func netDialWithTLSHandshake(netDial netDialerFunc, tlsConfig *tls.Config, u *ur
 		if err != nil {
 			return nil, err
 		}
-		cfg := cloneTLSConfig(tlsConfig)
-		if cfg.ServerName == "" {
-			cfg.ServerName = hostNoPort
-		}
+		cfg := backendTLSConfig(tlsConfig, hostNoPort, tryH2, allowHTTP1, forceHTTP1)
 		tlsConn := tls.Client(conn, cfg)
 		// Do the TLS handshake using TLSConfig over the wrapped connection.
 		if trace != nil && trace.TLSHandshakeStart != nil {
@@ -516,6 +713,40 @@ func netDialWithTLSHandshake(netDial netDialerFunc, tlsConfig *tls.Config, u *ur
 		}
 		return tlsConn, nil
 	}
+}
+
+func backendTLSConfig(base *tls.Config, hostNoPort string, tryH2, allowHTTP1, forceHTTP1 bool) *tls.Config {
+	cfg := cloneTLSConfig(base)
+	if cfg.ServerName == "" {
+		cfg.ServerName = hostNoPort
+	}
+	switch {
+	case forceHTTP1:
+		cfg.NextProtos = []string{"http/1.1"}
+	case !tryH2:
+		if len(cfg.NextProtos) > 0 {
+			filtered := make([]string, 0, len(cfg.NextProtos))
+			hadH2 := false
+			for _, p := range cfg.NextProtos {
+				if p == "h2" {
+					hadH2 = true
+					continue
+				}
+				filtered = append(filtered, p)
+			}
+			if hadH2 && len(filtered) == 0 {
+				filtered = []string{"http/1.1"}
+			}
+			cfg.NextProtos = filtered
+		}
+	case len(cfg.NextProtos) == 0:
+		if allowHTTP1 {
+			cfg.NextProtos = []string{"h2", "http/1.1"}
+		} else {
+			cfg.NextProtos = []string{"h2"}
+		}
+	}
+	return cfg
 }
 
 // Returns wrapped "netDial" function, setting passed deadline.

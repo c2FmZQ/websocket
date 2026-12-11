@@ -3,8 +3,8 @@
 // license that can be found in the LICENSE file.
 
 // Package websocket implements the WebSocket protocol defined in RFC 6455,
-// with server-side support for WebSocket over HTTP/2 (RFC 8441) and HTTP/3
-// (RFC 9220).
+// with client and server support for WebSocket over HTTP/2 (RFC 8441) and
+// server-side support for WebSocket over HTTP/3 (RFC 9220).
 //
 // # Overview
 //
@@ -262,4 +262,14 @@
 //   - Go 1.24–1.27: set GODEBUG=http2xconnect=1 in the environment at startup,
 //     or blank-import github.com/c2FmZQ/websocket/h2xconnect before any package
 //     that imports net/http.
+//
+// On the client side, WebSocket over HTTP/2 is opt-in: by default Dialer uses
+// HTTP/1.1 Upgrade only. Set Dialer.Protocols (*http.Protocols) to attempt
+// HTTP/2 Extended CONNECT (RFC 8441) for wss:// URLs or cleartext HTTP/2 (h2c)
+// for ws:// URLs. If HTTP/1.1 is also enabled, Dialer falls back to HTTP/1.1
+// Upgrade when the server does not advertise Extended CONNECT or responds with
+// 405 Method Not Allowed; otherwise it never falls back. On Go 1.27, the
+// HTTP/2 client requires building with -tags http2legacy
+// (https://go.dev/issue/53208); without it, dials that attempt HTTP/2 fail
+// with ErrHTTP2ExtendedConnectUnavailable.
 package websocket
