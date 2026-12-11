@@ -1,4 +1,4 @@
-// Copyright 2026 Robin Thellend <rthellend@rthellend.com>
+// Copyright 2026 The Gorilla WebSocket Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
