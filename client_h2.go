@@ -234,13 +234,10 @@ func (d *Dialer) handshakeH2(
 // data to the wire before the next Read. quic-go/http3 may still buffer it in
 // the QUIC stream.
 type buffersPipe struct {
-	mu      sync.Mutex
-	pending [][]byte
-	flushed bool
-	closed  bool
-	// inFlight is true while writeBuffers waits for the transport to
-	// consume pending.
-	inFlight  bool
+	mu        sync.Mutex
+	pending   [][]byte
+	flushed   bool
+	closed    bool
 	readErr   error
 	writeErr  error
 	readWake  chan struct{}
@@ -333,14 +330,8 @@ func (bp *buffersPipe) writeBuffers(bufs [][]byte, deadline time.Time, onTimeout
 	}
 	bp.pending = nonEmpty
 	bp.flushed = false
-	bp.inFlight = true
 	signalChan(bp.readWake)
 	bp.mu.Unlock()
-	defer func() {
-		bp.mu.Lock()
-		bp.inFlight = false
-		bp.mu.Unlock()
-	}()
 
 	var timer *time.Timer
 	var timerC <-chan time.Time
@@ -383,21 +374,31 @@ func (bp *buffersPipe) writeBuffers(bufs [][]byte, deadline time.Time, onTimeout
 	}
 }
 
-// writeInFlight reports whether a write waits for the transport, e.g. because
-// of flow control.
-func (bp *buffersPipe) writeInFlight() bool {
-	bp.mu.Lock()
-	defer bp.mu.Unlock()
-	return bp.inFlight
+func (bp *buffersPipe) Close() error {
+	bp.closeInFlight()
+	return nil
 }
 
-func (bp *buffersPipe) Close() error {
-	bp.closeWithError(nil, net.ErrClosed)
-	return nil
+// closeInFlight closes bp like Close, and reports whether a write was in
+// flight, i.e. the transport hadn't finished writing the data of the last
+// writeBuffers call, e.g. because of flow control. Checking under the same
+// lock as the close means that no write can start or finish in between.
+func (bp *buffersPipe) closeInFlight() bool {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	inFlight := !bp.flushed
+	bp.closeLocked(nil, net.ErrClosed)
+	return inFlight
 }
 
 func (bp *buffersPipe) closeWithError(readErr, writeErr error) {
 	bp.mu.Lock()
+	bp.closeLocked(readErr, writeErr)
+	bp.mu.Unlock()
+}
+
+// closeLocked closes bp. bp.mu must be held.
+func (bp *buffersPipe) closeLocked(readErr, writeErr error) {
 	if !bp.closed {
 		bp.closed = true
 		bp.readErr = readErr
@@ -406,7 +407,6 @@ func (bp *buffersPipe) closeWithError(readErr, writeErr error) {
 		signalChan(bp.readWake)
 		signalChan(bp.writeWake)
 	}
-	bp.mu.Unlock()
 }
 
 // clientStreamConn adapts a client-side HTTP/2 or HTTP/3 Extended CONNECT
@@ -575,10 +575,9 @@ func (s *clientStreamConn) Close() error {
 		}
 		s.mu.Unlock()
 
-		stalled := s.pw.writeInFlight()
 		// Closing pw ends the request body with io.EOF, after the data
 		// that was written.
-		_ = s.pw.Close()
+		stalled := s.pw.closeInFlight()
 		if s.cc != nil {
 			// HTTP/2. Close cc before r: transportResponseBody.Close
 			// can block on cc.wmu if unread bytes remain while a TCP
