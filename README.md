@@ -83,7 +83,7 @@ go get github.com/c2FmZQ/websocket
 
 ## HTTP/3 Client Notes
 
-* **Opt-in, bring your own transport:** this package doesn't implement HTTP/3 or depend on `quic-go`. Set `Dialer.HTTP3Transport` to an HTTP/3 `http.RoundTripper` that takes the `:protocol` pseudo-header from `Request.Proto`, such as [`quic-go/http3`](https://pkg.go.dev/github.com/quic-go/quic-go/http3)'s `Transport`. The transport's QUIC and TLS settings and connection reuse apply.
+* **Opt-in, bring your own transport:** this package doesn't implement HTTP/3 or depend on `quic-go`. Set `Dialer.HTTP3Transport` to an HTTP/3 `http.RoundTripper` that takes the `:protocol` pseudo-header from `Request.Proto`, such as [`quic-go/http3`](https://pkg.go.dev/github.com/quic-go/quic-go/http3)'s `Transport`. The transport's QUIC and TLS settings and connection reuse apply: HTTP/3 attempts don't use `Dialer.TLSClientConfig`, `NetDial`, `NetDialContext`, or `NetDialTLSContext`. The transport receives the context of `DialContext`, with its values.
 * **HTTP/3 first, with fallback:** for `wss://` URLs, `Dialer` tries HTTP/3 Extended `CONNECT` first, and falls back to the protocols in `Dialer.Protocols` (HTTP/1.1 Upgrade when it is `nil`) when the HTTP/3 request fails or the server responds with `405 Method Not Allowed`. Other responses, e.g. `403 Forbidden`, are returned without fallback.
   ```go
   dialer := &websocket.Dialer{HTTP3Transport: &http3.Transport{}}
@@ -91,8 +91,8 @@ go get github.com/c2FmZQ/websocket
 * **HTTP/3 only:** set `Dialer.Protocols` to `&http.Protocols{}` to require HTTP/3 and never fall back.
 * **Not used:** for `ws://` URLs, or when `Dialer.Proxy` returns a proxy.
 * **Fallback delay:** when UDP is blocked, the fallback only happens when the HTTP/3 transport gives up, e.g. after its QUIC handshake timeout. `Dialer.HandshakeTimeout` covers all the attempts.
-* **Connection lifetime:** closing a `*websocket.Conn` only closes its stream. The `Dialer` never closes `HTTP3Transport`.
-* **Read deadlines and addresses:** as over HTTP/2, a read deadline that expires while a read is blocked aborts the stream. `LocalAddr` and `RemoteAddr` only return the URL's host and port, with the `udp` network, because the transport doesn't expose its QUIC connections.
+* **Connection lifetime:** closing a `*websocket.Conn` only closes its stream, after the data that was written, or resets it when a write is blocked, e.g. by flow control. The `Dialer` never closes `HTTP3Transport`.
+* **Read deadlines and addresses:** as over HTTP/2, a read deadline that expires while a read is blocked aborts the stream. The transport doesn't expose its QUIC connections, so `RemoteAddr` returns the URL's host and port, and `LocalAddr` an empty address, both with the `udp` network.
 
 ## License
 

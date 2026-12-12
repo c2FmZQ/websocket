@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 )
 
@@ -36,11 +35,10 @@ func (d *Dialer) handshakeH3(
 	canFallback bool,
 ) (conn *Conn, resp *http.Response, fallback bool, err error) {
 	bp := newBuffersPipe()
-	// The stream outlives ctx, which only bounds the handshake.
-	streamCtx, streamCancel := context.WithCancel(context.Background())
-	if trace := httptrace.ContextClientTrace(ctx); trace != nil {
-		streamCtx = httptrace.WithClientTrace(streamCtx, trace)
-	}
+	// The stream outlives ctx, which only bounds the handshake. Keep ctx's
+	// values, e.g. an httptrace.ClientTrace, or values that the caller's
+	// HTTP3Transport uses.
+	streamCtx, streamCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer func() {
 		if streamCancel != nil {
 			streamCancel()

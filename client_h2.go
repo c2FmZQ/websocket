@@ -226,16 +226,21 @@ func (d *Dialer) handshakeH2(
 	return conn, resp, false, nil
 }
 
-// buffersPipe connects clientStreamConn writes to an HTTP/2 client request
-// body reader. It allows writeBuffers to pass multiple slices (e.g. WebSocket
-// frame header + payload) to be drained in a single Read so http2 emits one
-// DATA frame and one Flush per WebSocket frame, and waits until the next Read
-// confirms that http2 flushed the data to the wire.
+// buffersPipe connects clientStreamConn writes to an HTTP/2 or HTTP/3 client
+// request body reader. It allows writeBuffers to pass multiple slices (e.g.
+// WebSocket frame header + payload) to be drained in a single Read so the
+// transport emits one DATA frame per WebSocket frame, and waits until the
+// next Read confirms that the transport consumed the data. http2 flushes the
+// data to the wire before the next Read. quic-go/http3 may still buffer it in
+// the QUIC stream.
 type buffersPipe struct {
-	mu        sync.Mutex
-	pending   [][]byte
-	flushed   bool
-	closed    bool
+	mu      sync.Mutex
+	pending [][]byte
+	flushed bool
+	closed  bool
+	// inFlight is true while writeBuffers waits for the transport to
+	// consume pending.
+	inFlight  bool
 	readErr   error
 	writeErr  error
 	readWake  chan struct{}
@@ -328,8 +333,14 @@ func (bp *buffersPipe) writeBuffers(bufs [][]byte, deadline time.Time, onTimeout
 	}
 	bp.pending = nonEmpty
 	bp.flushed = false
+	bp.inFlight = true
 	signalChan(bp.readWake)
 	bp.mu.Unlock()
+	defer func() {
+		bp.mu.Lock()
+		bp.inFlight = false
+		bp.mu.Unlock()
+	}()
 
 	var timer *time.Timer
 	var timerC <-chan time.Time
@@ -370,6 +381,14 @@ func (bp *buffersPipe) writeBuffers(bufs [][]byte, deadline time.Time, onTimeout
 			return os.ErrDeadlineExceeded
 		}
 	}
+}
+
+// writeInFlight reports whether a write waits for the transport, e.g. because
+// of flow control.
+func (bp *buffersPipe) writeInFlight() bool {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	return bp.inFlight
 }
 
 func (bp *buffersPipe) Close() error {
@@ -556,15 +575,35 @@ func (s *clientStreamConn) Close() error {
 		}
 		s.mu.Unlock()
 
-		// Close pw and cc before r: transportResponseBody.Close can block on
-		// cc.wmu if unread bytes remain while a TCP write is stalled, whereas
-		// cc.Close closes the underlying net.Conn and unblocks everything.
+		stalled := s.pw.writeInFlight()
+		// Closing pw ends the request body with io.EOF, after the data
+		// that was written.
 		_ = s.pw.Close()
-		s.cancel()
 		if s.cc != nil {
+			// HTTP/2. Close cc before r: transportResponseBody.Close
+			// can block on cc.wmu if unread bytes remain while a TCP
+			// write is stalled, whereas cc.Close closes the underlying
+			// net.Conn and unblocks everything.
+			s.cancel()
 			s.closeErr = s.cc.Close()
+			_ = s.r.Close()
+			return
 		}
-		_ = s.r.Close()
+		// HTTP/3, on a connection that the caller owns. Canceling the
+		// request resets the stream, which discards the data that the
+		// peer didn't acknowledge yet, e.g. a close message. Do it only
+		// to unblock a stalled write.
+		if stalled {
+			s.cancel()
+			s.closeErr = s.r.Close()
+			return
+		}
+		// Otherwise, close r first: quic-go/http3 stops watching the
+		// request's context when the response body is closed, so the
+		// stream's send side ends with a FIN after the data that was
+		// written. cancel still stops transports that rely on it.
+		s.closeErr = s.r.Close()
+		s.cancel()
 	})
 	return s.closeErr
 }

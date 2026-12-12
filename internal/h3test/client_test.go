@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/c2FmZQ/websocket"
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
 
@@ -145,6 +146,9 @@ func TestDialerHTTP3(t *testing.T) {
 			if got := ws.RemoteAddr(); got.Network() != "udp" || got.String() != addr {
 				t.Errorf("RemoteAddr = %s/%s, want udp/%s", got.Network(), got, addr)
 			}
+			if got := ws.LocalAddr(); got.Network() != "udp" || got.String() != "" {
+				t.Errorf("LocalAddr = %s/%q, want udp/\"\"", got.Network(), got)
+			}
 
 			echo(t, ws, websocket.TextMessage, []byte("hello"))
 			large := make([]byte, 1<<20)
@@ -223,4 +227,143 @@ func TestDialerHTTP3SharedTransport(t *testing.T) {
 	}
 	defer ws3.Close()
 	echo(t, ws3, websocket.TextMessage, []byte("three"))
+}
+
+func TestDialerHTTP3CloseDeliversWrittenData(t *testing.T) {
+	// Close must not discard the data that was written before it, e.g. a
+	// last message that is still in the QUIC send buffer.
+	type result struct {
+		n   int
+		err error
+	}
+	got := make(chan result, 1)
+	addr, roots := newH3Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = (&websocket.Upgrader{}).Serve(w, r, nil, func(conn *websocket.Conn) {
+			// Read after the client closed the connection.
+			time.Sleep(200 * time.Millisecond)
+			_, p, err := conn.ReadMessage()
+			got <- result{len(p), err}
+		})
+	}))
+	ws, _, err := newH3Dialer(t, roots).Dial("wss://"+addr+"/ws", nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	const size = 1 << 20
+	if err := ws.WriteMessage(websocket.BinaryMessage, make([]byte, size)); err != nil {
+		t.Fatalf("WriteMessage: %v", err)
+	}
+	if err := ws.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case r := <-got:
+		if r.err != nil || r.n != size {
+			t.Fatalf("Server received (%d bytes, %v), want %d bytes", r.n, r.err, size)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Server didn't receive the message")
+	}
+}
+
+// newStalledServer starts a server that never reads, so that the client's
+// writes stop when QUIC flow control runs out.
+func newStalledServer(t *testing.T) (string, *x509.CertPool) {
+	t.Helper()
+	done := make(chan struct{})
+	addr, roots := newH3Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = (&websocket.Upgrader{}).Serve(w, r, nil, func(conn *websocket.Conn) {
+			<-done
+		})
+	}))
+	// Runs before the server's cleanup.
+	t.Cleanup(func() { close(done) })
+	return addr, roots
+}
+
+func TestDialerHTTP3WriteDeadline(t *testing.T) {
+	addr, roots := newStalledServer(t)
+	ws, _, err := newH3Dialer(t, roots).Dial("wss://"+addr+"/ws", nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer ws.Close()
+
+	msg := make([]byte, 1<<20)
+	for i := 0; ; i++ {
+		if i == 50 {
+			t.Fatal("Writes never stopped")
+		}
+		if err := ws.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+			t.Fatalf("SetWriteDeadline: %v", err)
+		}
+		err := ws.WriteMessage(websocket.BinaryMessage, msg)
+		if err == nil {
+			continue
+		}
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("WriteMessage error = %v, want a timeout", err)
+		}
+		break
+	}
+}
+
+func TestDialerHTTP3CloseResetsStalledStream(t *testing.T) {
+	// Close unblocks a write that waits for flow control, and resets the
+	// stream so that the transport doesn't keep a partial message.
+	closed := make(chan struct{})
+	serverErr := make(chan error, 1)
+	addr, roots := newH3Server(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = (&websocket.Upgrader{}).Serve(w, r, nil, func(conn *websocket.Conn) {
+			// Don't read until the client closed the connection.
+			<-closed
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					serverErr <- err
+					return
+				}
+			}
+		})
+	}))
+	ws, _, err := newH3Dialer(t, roots).Dial("wss://"+addr+"/ws", nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+
+	writeErr := make(chan error, 1)
+	go func() {
+		msg := make([]byte, 1<<20)
+		for i := 0; i < 50; i++ {
+			if err := ws.WriteMessage(websocket.BinaryMessage, msg); err != nil {
+				writeErr <- err
+				return
+			}
+		}
+		writeErr <- nil
+	}()
+	select {
+	case err := <-writeErr:
+		t.Fatalf("Writes never stopped: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	ws.Close()
+	close(closed)
+	select {
+	case err := <-writeErr:
+		if err == nil {
+			t.Fatal("WriteMessage succeeded after Close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close didn't unblock WriteMessage")
+	}
+	select {
+	case err := <-serverErr:
+		var streamErr *quic.StreamError
+		if !errors.As(err, &streamErr) || streamErr.ErrorCode != quic.StreamErrorCode(http3.ErrCodeRequestCanceled) {
+			t.Fatalf("Server ReadMessage error = %v, want H3_REQUEST_CANCELLED", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Server didn't see the end of the stream")
+	}
 }

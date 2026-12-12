@@ -303,3 +303,99 @@ func TestHTTP3HandshakeCanceled(t *testing.T) {
 		t.Errorf("DialContext took %s", d)
 	}
 }
+
+func TestHTTP3FallbackToHTTP2(t *testing.T) {
+	skipIfNoH2Client(t)
+	if reexecWithH2XConnect(t) {
+		return
+	}
+	srv := newH2EchoServer(t, Upgrader{}, nil)
+	tr := &fakeH3Transport{respond: respondWith(http.StatusMethodNotAllowed, "")}
+	d := Dialer{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		HTTP3Transport:  tr,
+		Protocols:       newProtocols(false, true, false),
+	}
+	ws, resp, err := d.Dial("wss"+strings.TrimPrefix(srv.URL, "https"), nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer ws.Close()
+	if resp.ProtoMajor != 2 {
+		t.Errorf("Response Proto = %s, want HTTP/2", resp.Proto)
+	}
+	if n := len(tr.requests()); n != 1 {
+		t.Errorf("HTTP3Transport got %d requests, want 1", n)
+	}
+	sendRecv(t, ws)
+}
+
+func TestHTTP3NotUsedWithProxy(t *testing.T) {
+	// With a proxy, the dialer skips HTTP/3 and uses HTTP/1.1 through the
+	// proxy.
+	websocketServer, websocketURL, err := newWebsocketServer(true)
+	if err != nil {
+		t.Fatalf("error starting websocket server: %v", err)
+	}
+	defer websocketServer.Close()
+	proxyServer, proxyServerURL, err := newProxyServer(false)
+	if err != nil {
+		t.Fatalf("error starting proxy server: %v", err)
+	}
+	defer proxyServer.Close()
+
+	tr := &fakeH3Transport{respond: failWith(errFakeH3)}
+	d := Dialer{
+		Proxy:           http.ProxyURL(proxyServerURL),
+		TLSClientConfig: tlsConfig(true, false),
+		Subprotocols:    []string{subprotocolV1},
+		HTTP3Transport:  tr,
+	}
+	ws, _, err := d.Dial(websocketURL.String(), nil)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer ws.Close()
+	sendReceiveData(t, ws)
+	if n := len(tr.requests()); n != 0 {
+		t.Errorf("HTTP3Transport got %d requests, want 0", n)
+	}
+	if n := proxyServer.numCalls(); n != 1 {
+		t.Errorf("Proxy got %d calls, want 1", n)
+	}
+}
+
+func TestHTTP3ContextValues(t *testing.T) {
+	// The transport gets the values of the DialContext context, e.g. for
+	// tracing.
+	type ctxKey struct{}
+	tr := &fakeH3Transport{respond: respondWith(http.StatusForbidden, "")}
+	d := Dialer{HTTP3Transport: tr, Protocols: onlyHTTP3()}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "value")
+	if _, _, err := d.DialContext(ctx, "wss://example.com/ws", nil); !errors.Is(err, ErrBadHandshake) {
+		t.Fatalf("DialContext error = %v, want ErrBadHandshake", err)
+	}
+	reqs := tr.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("HTTP3Transport got %d requests, want 1", len(reqs))
+	}
+	if got := reqs[0].Context().Value(ctxKey{}); got != "value" {
+		t.Errorf("Request context value = %v, want %q", got, "value")
+	}
+}
+
+func TestHTTP3UnsolicitedCompression(t *testing.T) {
+	tr := &fakeH3Transport{respond: func(req *http.Request) (*http.Response, error) {
+		resp := h3Response(req, http.StatusOK, "")
+		resp.Header.Set("Sec-WebSocket-Extensions", "permessage-deflate; server_no_context_takeover; client_no_context_takeover")
+		return resp, nil
+	}}
+	d := Dialer{HTTP3Transport: tr, Protocols: onlyHTTP3()}
+	ws, _, err := d.Dial("wss://example.com/ws", nil)
+	if !errors.Is(err, errInvalidCompression) {
+		if ws != nil {
+			ws.Close()
+		}
+		t.Fatalf("Dial error = %v, want %v", err, errInvalidCompression)
+	}
+}

@@ -182,11 +182,19 @@ type Dialer struct {
 	// when UDP is blocked, the fallback only happens when the HTTP/3
 	// transport gives up, e.g. after its QUIC handshake timeout.
 	//
+	// HTTP/3 attempts don't use TLSClientConfig, NetDial, NetDialContext,
+	// or NetDialTLSContext: configure HTTP3Transport instead. The dialer
+	// passes the context of DialContext, with its values, to
+	// HTTP3Transport, and HandshakeTimeout covers the HTTP/3 attempt and the
+	// fallback.
+	//
 	// The dialer doesn't close HTTP3Transport: closing the connection only
-	// closes its stream. Over HTTP/3, as over HTTP/2, a read deadline that
-	// expires while a read is blocked aborts the stream, and LocalAddr and
-	// RemoteAddr only return the host and port of the URL, with the "udp"
-	// network.
+	// closes its stream, after the data that was written, or resets it when
+	// a write is blocked, e.g. by flow control. Over HTTP/3, as
+	// over HTTP/2, a read deadline that expires while a read is blocked
+	// aborts the stream. The transport doesn't expose its QUIC connections,
+	// so RemoteAddr returns the host and port of the URL, and LocalAddr an
+	// empty address, both with the "udp" network.
 	HTTP3Transport http.RoundTripper
 }
 
