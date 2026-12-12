@@ -161,7 +161,33 @@ type Dialer struct {
 	// On Go 1.27, HTTP/2 Extended CONNECT requires building with
 	// -tags http2legacy (https://go.dev/issue/53208). Without it, dials that
 	// attempt HTTP/2 fail with ErrHTTP2ExtendedConnectUnavailable.
+	//
+	// Protocols doesn't include HTTP/3: see HTTP3Transport. With
+	// HTTP3Transport, a non-nil Protocols without any protocol, i.e.
+	// &http.Protocols{}, means HTTP/3 only.
 	Protocols *http.Protocols
+
+	// HTTP3Transport, if set, is used to open wss:// connections over
+	// HTTP/3 with Extended CONNECT (RFC 9220). It must be an HTTP/3
+	// http.RoundTripper that sends the :protocol pseudo-header from
+	// Request.Proto, like the http3.Transport of
+	// github.com/quic-go/quic-go/http3:
+	//
+	//	dialer.HTTP3Transport = &http3.Transport{}
+	//
+	// The dialer tries HTTP/3 first, unless a proxy is used. When the HTTP/3
+	// request fails, or the server responds with 405 Method Not Allowed, it
+	// falls back to the protocols in Protocols, if any. With Protocols set to
+	// &http.Protocols{}, it requires HTTP/3 and never falls back. Note that
+	// when UDP is blocked, the fallback only happens when the HTTP/3
+	// transport gives up, e.g. after its QUIC handshake timeout.
+	//
+	// The dialer doesn't close HTTP3Transport: closing the connection only
+	// closes its stream. Over HTTP/3, as over HTTP/2, a read deadline that
+	// expires while a read is blocked aborts the stream, and LocalAddr and
+	// RemoteAddr only return the host and port of the URL, with the "udp"
+	// network.
+	HTTP3Transport http.RoundTripper
 }
 
 // Dial creates a new client connection by calling DialContext with a background context.
@@ -198,20 +224,19 @@ var DefaultDialer = &Dialer{
 // nilDialer is dialer to use when receiver is nil.
 var nilDialer = *DefaultDialer
 
-func (d *Dialer) dialProtocols(scheme string) (tryH2, allowHTTP1 bool, err error) {
+var errNoProtocol = errors.New("websocket: no supported HTTP protocol configured")
+
+// dialProtocols returns the protocols that DialContext may use over TCP.
+func (d *Dialer) dialProtocols(scheme string) (tryH2, allowHTTP1 bool) {
 	if d.Protocols == nil {
-		return false, true, nil
+		return false, true
 	}
 	if scheme == "https" {
 		tryH2 = d.Protocols.HTTP2()
 	} else {
 		tryH2 = d.Protocols.UnencryptedHTTP2()
 	}
-	allowHTTP1 = d.Protocols.HTTP1()
-	if !tryH2 && !allowHTTP1 {
-		return false, false, errors.New("websocket: no supported HTTP protocol configured")
-	}
-	return tryH2, allowHTTP1, nil
+	return tryH2, d.Protocols.HTTP1()
 }
 
 func negotiatedProtocol(conn net.Conn) string {
@@ -256,9 +281,11 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 		return nil, nil, errMalformedURL
 	}
 
-	tryH2, allowHTTP1, err := d.dialProtocols(u.Scheme)
-	if err != nil {
-		return nil, nil, err
+	tryH2, allowHTTP1 := d.dialProtocols(u.Scheme)
+	// HTTP/3 always uses TLS.
+	tryH3 := d.HTTP3Transport != nil && u.Scheme == "https"
+	if !tryH3 && !tryH2 && !allowHTTP1 {
+		return nil, nil, errNoProtocol
 	}
 
 	reqHost, userHeaders, err := d.prepareUserHeaders(u, requestHeader)
@@ -287,6 +314,26 @@ func (d *Dialer) DialContext(ctx context.Context, urlStr string, requestHeader h
 		if err != nil {
 			return nil, nil, err
 		}
+	}
+
+	if tryH3 && proxyURL != nil {
+		// HTTP/3 can't go through an HTTP proxy.
+		tryH3 = false
+		if !tryH2 && !allowHTTP1 {
+			return nil, nil, errors.New("websocket: HTTP/3 can't be used with a proxy, and no other protocol is configured")
+		}
+	}
+
+	if tryH3 {
+		canFallback := tryH2 || allowHTTP1
+		conn, resp, fallback, err := d.handshakeH3(ctx, u, reqHost, d.buildExtendedConnectHeaders(u, userHeaders), canFallback)
+		if !fallback {
+			return conn, resp, err
+		}
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		// Fall back to HTTP/2 or HTTP/1.1 below.
 	}
 
 	if tryH2 {
@@ -388,7 +435,17 @@ func (d *Dialer) prepareUserHeaders(u *url.URL, requestHeader http.Header) (stri
 	return reqHost, hdr, nil
 }
 
+// buildH2Headers returns the headers of an HTTP/2 Extended CONNECT request.
+// golang.org/x/net/http2 takes the :protocol pseudo-header from the header.
 func (d *Dialer) buildH2Headers(u *url.URL, userHeaders http.Header) http.Header {
+	hdr := d.buildExtendedConnectHeaders(u, userHeaders)
+	hdr[":protocol"] = []string{"websocket"}
+	return hdr
+}
+
+// buildExtendedConnectHeaders returns the headers of an HTTP/2 or HTTP/3
+// Extended CONNECT request, without the :protocol pseudo-header.
+func (d *Dialer) buildExtendedConnectHeaders(u *url.URL, userHeaders http.Header) http.Header {
 	hdr := make(http.Header, len(userHeaders)+4)
 	if d.Jar != nil {
 		tmp := &http.Request{Header: hdr}
@@ -407,7 +464,6 @@ func (d *Dialer) buildH2Headers(u *url.URL, userHeaders http.Header) http.Header
 		}
 		hdr[k] = append([]string(nil), vs...)
 	}
-	hdr[":protocol"] = []string{"websocket"}
 	hdr["Sec-WebSocket-Version"] = []string{"13"}
 	if len(d.Subprotocols) > 0 {
 		hdr["Sec-WebSocket-Protocol"] = []string{strings.Join(d.Subprotocols, ", ")}

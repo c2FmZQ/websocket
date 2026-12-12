@@ -4,7 +4,7 @@
 
 // Package websocket implements the WebSocket protocol defined in RFC 6455,
 // with client and server support for WebSocket over HTTP/2 (RFC 8441) and
-// server-side support for WebSocket over HTTP/3 (RFC 9220).
+// HTTP/3 (RFC 9220).
 //
 // # Overview
 //
@@ -272,4 +272,12 @@
 // HTTP/2 client requires building with -tags http2legacy
 // (https://go.dev/issue/53208); without it, dials that attempt HTTP/2 fail
 // with ErrHTTP2ExtendedConnectUnavailable.
+//
+// WebSocket over HTTP/3 is also opt-in on the client side. This package
+// doesn't implement HTTP/3: set Dialer.HTTP3Transport to an HTTP/3
+// http.RoundTripper, e.g. the http3.Transport of
+// github.com/quic-go/quic-go/http3. Dialer then tries HTTP/3 Extended CONNECT
+// first for wss:// URLs, and falls back to the protocols in Dialer.Protocols,
+// if any, when the HTTP/3 request fails or the server responds with 405 Method
+// Not Allowed. Set Dialer.Protocols to &http.Protocols{} to require HTTP/3.
 package websocket

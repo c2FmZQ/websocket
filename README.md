@@ -6,7 +6,7 @@
 `github.com/c2FmZQ/websocket` is a fork of [gorilla/websocket](https://github.com/gorilla/websocket) that adds support for:
 
 * **WebSocket over HTTP/2** ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441) Extended `CONNECT`, including cleartext `h2c`) — both server and client (client opt-in, with optional HTTP/1.1 Upgrade fallback)
-* **WebSocket over HTTP/3** ([RFC 9220](https://www.rfc-editor.org/rfc/rfc9220) Extended `CONNECT`, server-side, compatible with [`quic-go/http3`](https://pkg.go.dev/github.com/quic-go/quic-go/http3))
+* **WebSocket over HTTP/3** ([RFC 9220](https://www.rfc-editor.org/rfc/rfc9220) Extended `CONNECT`) — both server and client, compatible with [`quic-go/http3`](https://pkg.go.dev/github.com/quic-go/quic-go/http3), without depending on it (client opt-in, with optional HTTP/2 and HTTP/1.1 fallback)
 
 `Upgrader.Upgrade` and `Dialer.Dial` / `Dialer.DialContext` return a concrete `*websocket.Conn` across HTTP/1.1, HTTP/2, and HTTP/3, preserving drop-in API compatibility with `gorilla/websocket`—including subprotocol negotiation, `permessage-deflate` compression ([RFC 7692](https://www.rfc-editor.org/rfc/rfc7692)), `PreparedMessage`, `WriteBufferPool`, and JSON helpers.
 
@@ -80,6 +80,19 @@ go get github.com/c2FmZQ/websocket
 * **Cleartext HTTP/2 (`h2c`) for `ws://` URLs:** call `p.SetUnencryptedHTTP2(true)` (optionally with `p.SetHTTP1(true)` to fall back to HTTP/1.1).
 * **Read deadlines:** over HTTP/2, a read deadline that expires while a read is blocked aborts the stream, so the connection can no longer be written to either (for example, to send a close message).
 * **Go 1.27 build tag (`-tags http2legacy`):** Go 1.27's `net/http` rejects the `:protocol` header ([go.dev/issue/53208](https://go.dev/issue/53208)), and `golang.org/x/net/http2` wraps `net/http` by default on Go 1.27. Build with `-tags http2legacy` to use the HTTP/2 client on Go 1.27. Without that tag, dials that attempt HTTP/2 fail with `websocket.ErrHTTP2ExtendedConnectUnavailable` (they do not silently fall back).
+
+## HTTP/3 Client Notes
+
+* **Opt-in, bring your own transport:** this package doesn't implement HTTP/3 or depend on `quic-go`. Set `Dialer.HTTP3Transport` to an HTTP/3 `http.RoundTripper` that takes the `:protocol` pseudo-header from `Request.Proto`, such as [`quic-go/http3`](https://pkg.go.dev/github.com/quic-go/quic-go/http3)'s `Transport`. The transport's QUIC and TLS settings and connection reuse apply.
+* **HTTP/3 first, with fallback:** for `wss://` URLs, `Dialer` tries HTTP/3 Extended `CONNECT` first, and falls back to the protocols in `Dialer.Protocols` (HTTP/1.1 Upgrade when it is `nil`) when the HTTP/3 request fails or the server responds with `405 Method Not Allowed`. Other responses, e.g. `403 Forbidden`, are returned without fallback.
+  ```go
+  dialer := &websocket.Dialer{HTTP3Transport: &http3.Transport{}}
+  ```
+* **HTTP/3 only:** set `Dialer.Protocols` to `&http.Protocols{}` to require HTTP/3 and never fall back.
+* **Not used:** for `ws://` URLs, or when `Dialer.Proxy` returns a proxy.
+* **Fallback delay:** when UDP is blocked, the fallback only happens when the HTTP/3 transport gives up, e.g. after its QUIC handshake timeout. `Dialer.HandshakeTimeout` covers all the attempts.
+* **Connection lifetime:** closing a `*websocket.Conn` only closes its stream. The `Dialer` never closes `HTTP3Transport`.
+* **Read deadlines and addresses:** as over HTTP/2, a read deadline that expires while a read is blocked aborts the stream. `LocalAddr` and `RemoteAddr` only return the URL's host and port, with the `udp` network, because the transport doesn't expose its QUIC connections.
 
 ## License
 

@@ -206,7 +206,7 @@ func (d *Dialer) handshakeH2(
 	}
 
 	rawBody := resp.Body
-	sc := newH2ClientStreamConn(rawBody, bp, streamCancel, cc, netConn.LocalAddr(), netConn.RemoteAddr())
+	sc := newClientStreamConn(rawBody, bp, streamCancel, cc, netConn.LocalAddr(), netConn.RemoteAddr())
 	conn = newConn(sc, false, d.ReadBufferSize, d.WriteBufferSize, d.WriteBufferPool, nil, nil)
 	if err := d.negotiateClientCompression(resp, conn); err != nil {
 		_ = sc.Close()
@@ -226,7 +226,7 @@ func (d *Dialer) handshakeH2(
 	return conn, resp, false, nil
 }
 
-// buffersPipe connects h2ClientStreamConn writes to an HTTP/2 client request
+// buffersPipe connects clientStreamConn writes to an HTTP/2 client request
 // body reader. It allows writeBuffers to pass multiple slices (e.g. WebSocket
 // frame header + payload) to be drained in a single Read so http2 emits one
 // DATA frame and one Flush per WebSocket frame, and waits until the next Read
@@ -241,7 +241,7 @@ type buffersPipe struct {
 	readWake  chan struct{}
 	writeWake chan struct{}
 	// scratch backs pending. It is reused across writeBuffers calls, which
-	// h2ClientStreamConn.writeMu serializes; Read touches it only while
+	// clientStreamConn.writeMu serializes; Read touches it only while
 	// pending is non-empty, and writeBuffers returns only once pending is
 	// drained or cleared.
 	scratch [][]byte
@@ -390,13 +390,16 @@ func (bp *buffersPipe) closeWithError(readErr, writeErr error) {
 	bp.mu.Unlock()
 }
 
-// h2ClientStreamConn adapts a client-side HTTP/2 Extended CONNECT stream to
-// net.Conn and buffersWriter.
-type h2ClientStreamConn struct {
-	r          io.ReadCloser
-	pw         *buffersPipe
-	cancel     context.CancelFunc
-	cc         *http2.ClientConn
+// clientStreamConn adapts a client-side HTTP/2 or HTTP/3 Extended CONNECT
+// stream to net.Conn and buffersWriter.
+type clientStreamConn struct {
+	r      io.ReadCloser
+	pw     *buffersPipe
+	cancel context.CancelFunc
+	// cc is the connection that carries only this stream, or nil when the
+	// stream is on a connection that the caller owns, e.g. with
+	// Dialer.HTTP3Transport.
+	cc         io.Closer
 	localAddr  net.Addr
 	remoteAddr net.Addr
 
@@ -417,18 +420,18 @@ type h2ClientStreamConn struct {
 }
 
 var (
-	_ net.Conn      = (*h2ClientStreamConn)(nil)
-	_ buffersWriter = (*h2ClientStreamConn)(nil)
+	_ net.Conn      = (*clientStreamConn)(nil)
+	_ buffersWriter = (*clientStreamConn)(nil)
 )
 
-func newH2ClientStreamConn(
+func newClientStreamConn(
 	r io.ReadCloser,
 	pw *buffersPipe,
 	cancel context.CancelFunc,
-	cc *http2.ClientConn,
+	cc io.Closer,
 	localAddr, remoteAddr net.Addr,
-) *h2ClientStreamConn {
-	return &h2ClientStreamConn{
+) *clientStreamConn {
+	return &clientStreamConn{
 		r:          r,
 		pw:         pw,
 		cancel:     cancel,
@@ -438,7 +441,7 @@ func newH2ClientStreamConn(
 	}
 }
 
-func (s *h2ClientStreamConn) Read(p []byte) (int, error) {
+func (s *clientStreamConn) Read(p []byte) (int, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -485,7 +488,7 @@ func (s *h2ClientStreamConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (s *h2ClientStreamConn) onReadTimeout(gen uint64) {
+func (s *clientStreamConn) onReadTimeout(gen uint64) {
 	s.mu.Lock()
 	if s.closed || !s.reading || s.readGen != gen {
 		s.mu.Unlock()
@@ -501,25 +504,27 @@ func (s *h2ClientStreamConn) onReadTimeout(gen uint64) {
 // abortStream permanently tears down the stream after a read timeout. The
 // response body has no deadline of its own, so the only way to interrupt a
 // blocked Read is to abort the stream, which also ends the write side.
-func (s *h2ClientStreamConn) abortStream() {
+func (s *clientStreamConn) abortStream() {
 	// Close cc before r, as in Close: transportResponseBody.Close can block
 	// on cc.wmu if unread bytes remain while a TCP write is stalled, whereas
 	// cc.Close closes the underlying net.Conn and unblocks everything. cc
 	// carries only this stream.
 	_ = s.pw.Close()
 	s.cancel()
-	_ = s.cc.Close()
+	if s.cc != nil {
+		_ = s.cc.Close()
+	}
 	_ = s.r.Close()
 }
 
-func (s *h2ClientStreamConn) Write(p []byte) (int, error) {
+func (s *clientStreamConn) Write(p []byte) (int, error) {
 	if err := s.writeBuffers([][]byte{p}); err != nil {
 		return 0, err
 	}
 	return len(p), nil
 }
 
-func (s *h2ClientStreamConn) writeBuffers(bufs [][]byte) error {
+func (s *clientStreamConn) writeBuffers(bufs [][]byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
@@ -540,7 +545,7 @@ func (s *h2ClientStreamConn) writeBuffers(bufs [][]byte) error {
 	return err
 }
 
-func (s *h2ClientStreamConn) Close() error {
+func (s *clientStreamConn) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
@@ -556,23 +561,25 @@ func (s *h2ClientStreamConn) Close() error {
 		// cc.Close closes the underlying net.Conn and unblocks everything.
 		_ = s.pw.Close()
 		s.cancel()
-		s.closeErr = s.cc.Close()
+		if s.cc != nil {
+			s.closeErr = s.cc.Close()
+		}
 		_ = s.r.Close()
 	})
 	return s.closeErr
 }
 
-func (s *h2ClientStreamConn) LocalAddr() net.Addr  { return s.localAddr }
-func (s *h2ClientStreamConn) RemoteAddr() net.Addr { return s.remoteAddr }
+func (s *clientStreamConn) LocalAddr() net.Addr  { return s.localAddr }
+func (s *clientStreamConn) RemoteAddr() net.Addr { return s.remoteAddr }
 
-func (s *h2ClientStreamConn) SetDeadline(t time.Time) error {
+func (s *clientStreamConn) SetDeadline(t time.Time) error {
 	if err := s.SetReadDeadline(t); err != nil {
 		return err
 	}
 	return s.SetWriteDeadline(t)
 }
 
-func (s *h2ClientStreamConn) SetReadDeadline(t time.Time) error {
+func (s *clientStreamConn) SetReadDeadline(t time.Time) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -605,7 +612,7 @@ func (s *h2ClientStreamConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func (s *h2ClientStreamConn) SetWriteDeadline(t time.Time) error {
+func (s *clientStreamConn) SetWriteDeadline(t time.Time) error {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
